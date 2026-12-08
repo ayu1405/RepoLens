@@ -1,3 +1,4 @@
+import { githubFileUrl } from '../../lib/githubUrl';
 import { useState } from 'react';
 import { ExternalLink, ChevronDown, ChevronRight } from 'lucide-react';
 import clsx from 'clsx';
@@ -38,7 +39,7 @@ export default function FileImpactCard({ file, owner, repo, branch = 'main' }: P
 
   const githubUrl =
     owner && repo
-      ? `https://github.com/${owner}/${repo}/blob/${branch}/${file.path}`
+      ? githubFileUrl(owner, repo, branch, file.path)
       : undefined;
 
   return (

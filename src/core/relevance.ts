@@ -109,8 +109,8 @@ function impactFor(index: number): ImpactLevel {
   return index < 3 ? 'high' : index < 6 ? 'medium' : 'low';
 }
 
-/** A deliberately transparent fallback response grounded entirely in the local graph. */
-export function createLocalMockImpact(request: string, graph: DependencyGraph): ImpactResponse {
+/** Produces an impact report from the local dependency graph. */
+export function createLocalImpact(request: string, graph: DependencyGraph): ImpactResponse {
   const ranked = rankRelevantFiles(request, graph);
   const selected = new Set(ranked.map((item) => item.path));
   const affectedFiles = ranked.map((item, index) => {
@@ -135,15 +135,15 @@ export function createLocalMockImpact(request: string, graph: DependencyGraph): 
     if (dependencyPaths.length === 3) break;
   }
 
-  const testFiles = Object.keys(graph).filter((path) => /(?:^|\/)(?:test|tests|__tests__)\//i.test(path) || /\.(?:test|spec)\.[tj]sx?$/i.test(path));
+  const testFiles = Object.keys(graph).filter((path) => /(?:^|\/)(?:test|tests|__tests__)\//i.test(path) || /\.(?:test|spec)\.[cm]?[tj]sx?$/i.test(path));
   const score = ranked.reduce((total, item) => total + item.score, 0);
   return {
-    summary: `Local mock analysis ranked ${affectedFiles.length} graph-backed files for “${request}”. It is a deterministic fallback based on names, summaries, exports, and dependency relationships—not an AI recommendation.`,
+    summary: `Local analysis ranked ${affectedFiles.length} graph-backed files for “${request}”. It uses names, summaries, exports, and dependency relationships.`,
     affectedFiles,
     dependencyPaths,
     testsToUpdate: testFiles.slice(0, 3),
     risks: [
-      'Validate the suggested changes against application behavior; this local fallback does not inspect source semantics.',
+      'Validate the suggested changes against application behavior; local scoring uses repository metadata.',
       'Review indirect callers before merging changes to high-impact shared modules.',
     ],
     confidence: Math.min(0.85, Math.max(0.35, 0.35 + Math.min(score, 60) / 120)),

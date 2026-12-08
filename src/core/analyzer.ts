@@ -1,85 +1,138 @@
+import ts from 'typescript';
 import type { DependencyGraph, GraphNode } from './types';
 
-const SOURCE_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx'];
-
 export type SourceFile = { path: string; content: string };
-export type PathConfig = { baseUrl?: string; paths?: Record<string, string[]> };
+type ModuleReference = { specifier: string; mode: ts.ResolutionMode };
 
-const cleanPath = (value: string) => value.replace(/^\.\//, '').replace(/\/+/g, '/').replace(/\/\/+/g, '/');
+function readImports(source: ts.SourceFile): ModuleReference[] {
+  const imports: ModuleReference[] = [];
+  function add(node: ts.Node | undefined, mode: ts.ResolutionMode): void {
+    if (node && ts.isStringLiteralLike(node)) imports.push({ specifier: node.text, mode });
+  }
+
+  function visit(node: ts.Node): void {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      add(node.moduleSpecifier, ts.ModuleKind.ESNext);
+    } else if (ts.isExternalModuleReference(node)) {
+      add(node.expression, ts.ModuleKind.CommonJS);
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      add(node.argument.literal, ts.ModuleKind.ESNext);
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+        add(node.arguments[0], ts.ModuleKind.ESNext);
+      } else if (ts.isIdentifier(callee) && callee.text === 'require' && node.arguments.length === 1) {
+        add(node.arguments[0], ts.ModuleKind.CommonJS);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(source);
+  return imports;
+}
+
+/** Extracts literal module references without matching comments or ordinary strings. */
+export function parseImportSpecifiers(content: string, path = 'source.tsx'): string[] {
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest);
+  return [...new Set(readImports(source).map(({ specifier }) => specifier))];
+}
 
 function dirname(path: string): string {
-  const slash = path.lastIndexOf('/');
-  return slash === -1 ? '' : path.slice(0, slash);
+  return path.slice(0, Math.max(0, path.lastIndexOf('/')));
 }
 
-function join(base: string, target: string): string {
-  const segments = `${base}/${target}`.split('/');
-  const resolved: string[] = [];
-  for (const segment of segments) {
-    if (!segment || segment === '.') continue;
-    if (segment === '..') resolved.pop();
-    else resolved.push(segment);
+function absolute(path: string): string {
+  const segments: string[] = [];
+  for (const segment of path.split('/')) {
+    if (segment === '..') segments.pop();
+    else if (segment && segment !== '.') segments.push(segment);
   }
-  return resolved.join('/');
+  return '/' + segments.join('/');
 }
 
-/** Extracts static imports, re-exports, CommonJS requires, and string-literal dynamic imports. */
-export function parseImportSpecifiers(content: string): string[] {
-  const found = new Set<string>();
-  const patterns = [
-    /\b(?:import|export)\s+(?:type\s+)?(?:[^'"\n;]+?\s+from\s+)?['"]([^'"]+)['"]/g,
-    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-  ];
-  for (const pattern of patterns) {
-    for (const match of content.matchAll(pattern)) found.add(match[1]);
-  }
-  return [...found];
+/** Lists relative extends candidates for the repository metadata downloader. */
+export function extendedConfigPaths(file: SourceFile): string[] {
+  const config = ts.parseConfigFileTextToJson(file.path, file.content).config;
+  const references: unknown[] = Array.isArray(config?.extends) ? config.extends : [config?.extends];
+  return references.flatMap((ref) => {
+    if (typeof ref !== 'string' || !ref.startsWith('.')) return [];
+    const base = absolute(`${dirname(file.path)}/${ref}`).slice(1);
+    return [base, `${base}.json`, `${base}/tsconfig.json`];
+  });
 }
 
-function candidatePaths(base: string): string[] {
-  const normalized = cleanPath(base);
-  const ext = SOURCE_EXTENSIONS.find((extension) => normalized.endsWith(extension));
-  if (ext) {
-    const stem = normalized.slice(0, -ext.length);
-    // A compiled .js import commonly points back to a TS source module.
-    return [...new Set([normalized, ...SOURCE_EXTENSIONS.map((extension) => `${stem}${extension}`)])];
-  }
-  return [
-    ...SOURCE_EXTENSIONS.map((extension) => `${normalized}${extension}`),
-    ...SOURCE_EXTENSIONS.map((extension) => `${normalized}/index${extension}`),
-  ];
-}
+export function createModuleResolver(sourcePaths: string[], metadata: SourceFile[] = []) {
+  const sources = new Set(sourcePaths.map(absolute));
+  const texts = new Map(metadata.map(({ path, content }) => [absolute(path), content]));
+  const directories = new Set(['/']);
+  const packages = new Map<string, string | null>();
 
-function aliasTarget(specifier: string, config: PathConfig): string | null {
-  for (const [pattern, targets] of Object.entries(config.paths ?? {})) {
-    const star = pattern.indexOf('*');
-    const prefix = star === -1 ? pattern : pattern.slice(0, star);
-    const suffix = star === -1 ? '' : pattern.slice(star + 1);
-    if (!specifier.startsWith(prefix) || !specifier.endsWith(suffix)) continue;
-    const replacement = star === -1 ? '' : specifier.slice(prefix.length, specifier.length - suffix.length);
-    const target = targets[0];
-    if (target) return target.replace('*', replacement);
+  for (const path of [...sources, ...texts.keys()]) {
+    for (let dir = dirname(path); dir && !directories.has(dir); dir = dirname(dir)) directories.add(dir);
   }
-  return null;
-}
+  for (const [path, content] of texts) {
+    if (!path.endsWith('/package.json')) continue;
+    const name: unknown = ts.parseConfigFileTextToJson(path, content).config?.name;
+    if (typeof name !== 'string' || !name) continue;
+    packages.set(name, packages.has(name) ? null : dirname(path));
+  }
 
-/** Resolves only repository-local modules. Package imports intentionally return null. */
-export function resolveImport(
-  fromPath: string,
-  specifier: string,
-  available: Set<string>,
-  config: PathConfig = {},
-): string | null {
-  let target: string | null = null;
-  if (specifier.startsWith('.')) {
-    target = join(dirname(fromPath), specifier);
-  } else {
-    const alias = aliasTarget(specifier, config);
-    if (alias) target = join(config.baseUrl ?? '', alias);
+  function workspacePath(path: string): string {
+    const match = /\/node_modules\/((?:@[^/]+\/)?[^/]+)(\/.*)?$/.exec(path);
+    const directory = match && packages.get(match[1]);
+    return directory != null && match ? directory + (match[2] ?? '') : path;
   }
-  if (!target) return null;
-  return candidatePaths(target).find((candidate) => available.has(candidate)) ?? null;
+
+  // A virtual node_modules lets the compiler apply package exports and conditions
+  // to workspace packages without installing the repository's dependencies.
+  const host: ts.ModuleResolutionHost & ts.ParseConfigHost = {
+    fileExists: (path) => sources.has(workspacePath(path)) || texts.has(workspacePath(path)),
+    readFile: (path) => texts.get(workspacePath(path)),
+    directoryExists: (path) => directories.has(workspacePath(path)) ||
+      /\/node_modules(?:\/@[^/]+)?$/.test(path),
+    realpath: workspacePath,
+    getCurrentDirectory: () => '/',
+    useCaseSensitiveFileNames: true,
+    readDirectory: () => [],
+  };
+  const defaults: ts.CompilerOptions = {
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowJs: true,
+  };
+  const configurations = new Map<string, ts.CompilerOptions>();
+  const resolutionCaches = new Map<ts.CompilerOptions, ts.ModuleResolutionCache>();
+
+  function optionsFor(directory: string): ts.CompilerOptions {
+    const cached = configurations.get(directory);
+    if (cached) return cached;
+    const configPath = ['tsconfig.json', 'jsconfig.json'].map((name) => `${directory}/${name}`).find((path) => texts.has(path));
+    const options = configPath
+      ? {
+        ...defaults,
+        ...ts.parseJsonConfigFileContent(
+          ts.readConfigFile(configPath, host.readFile).config ?? {}, host, directory || '/', undefined, configPath,
+        ).options,
+      }
+      : directory ? optionsFor(dirname(directory)) : defaults;
+    configurations.set(directory, options);
+    return options;
+  }
+
+  return (fromPath: string, specifier: string, mode: ts.ResolutionMode = ts.ModuleKind.ESNext): string | null => {
+    const from = absolute(fromPath);
+    const options = optionsFor(dirname(from));
+    let cache = resolutionCaches.get(options);
+    if (!cache) {
+      cache = ts.createModuleResolutionCache('/', (path) => path, options);
+      resolutionCaches.set(options, cache);
+    }
+    const result = ts.resolveModuleName(specifier, from, options, host, cache, undefined, mode);
+    const resolved = result.resolvedModule?.resolvedFileName;
+    if (!resolved) return null;
+    const local = workspacePath(resolved);
+    return sources.has(local) ? local.slice(1) : null;
+  };
 }
 
 export function summarizeFile(content: string): Pick<GraphNode, 'summary' | 'exports'> {
@@ -94,39 +147,28 @@ export function summarizeFile(content: string): Pick<GraphNode, 'summary' | 'exp
   const declarations = [...content.matchAll(/\b(?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*)/g)]
     .map((match) => match[1]).slice(0, 5);
   const comment = content.match(/^\s*(?:\/\/\s*([^\n]+)|\/\*\*?\s*([\s\S]*?)\*\/)/)?.slice(1).find(Boolean)
-    ?.replace(/\s*\*\s*/g, ' ').trim();
+    ?.replace(/\s*\*\s*/g, ' ').trim().slice(0, 300);
   const parts = [
     comment,
     names.length ? `Exports: ${names.join(', ')}.` : '',
     declarations.length ? `Defines: ${declarations.join(', ')}.` : '',
   ].filter(Boolean);
-  return { exports: names, summary: parts.join(' ') || 'Source module.' };
+  return { exports: names, summary: parts.join(' ').slice(0, 500) || 'Source module.' };
 }
 
-export function buildDependencyGraph(files: SourceFile[], config: PathConfig = {}): DependencyGraph {
-  const available = new Set(files.map((file) => cleanPath(file.path)));
-  const graph: DependencyGraph = {};
-  for (const file of files) {
-    const path = cleanPath(file.path);
-    const imports = parseImportSpecifiers(file.content)
-      .map((specifier) => resolveImport(path, specifier, available, config))
-      .filter((resolved): resolved is string => Boolean(resolved));
-    const { summary, exports } = summarizeFile(file.content);
+export function buildDependencyGraph(files: SourceFile[], metadata: SourceFile[] = []): DependencyGraph {
+  const resolveImport = createModuleResolver(files.map((file) => file.path), metadata);
+  const graph: DependencyGraph = Object.create(null);
+  for (const { path, content } of files) {
+    const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest);
+    const imports = readImports(source)
+      .map(({ specifier, mode }) => resolveImport(path, specifier, mode))
+      .filter((resolved): resolved is string => resolved !== null);
+    const { summary, exports } = summarizeFile(content);
     graph[path] = { path, imports: [...new Set(imports)], dependents: [], summary, exports };
   }
   for (const node of Object.values(graph)) {
-    for (const imported of node.imports) graph[imported]?.dependents.push(node.path);
+    for (const imported of node.imports) graph[imported].dependents.push(node.path);
   }
   return graph;
-}
-
-/** Parses common tsconfig JSON-with-comments safely enough for path aliases. */
-export function parseTsconfig(content: string): PathConfig {
-  try {
-    const cleaned = content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-    const parsed = JSON.parse(cleaned) as { compilerOptions?: { baseUrl?: string; paths?: Record<string, string[]> } };
-    return { baseUrl: parsed.compilerOptions?.baseUrl, paths: parsed.compilerOptions?.paths };
-  } catch {
-    return {};
-  }
 }

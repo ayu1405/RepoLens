@@ -1,4 +1,4 @@
-import { useState, useRef } from 'react';
+import { useEffect, useLayoutEffect, useState, useRef } from 'react';
 import {
   Search,
   Zap,
@@ -18,8 +18,9 @@ import type { ImpactLevel, ImpactResponse, DependencyGraph, RepoMeta } from '../
 import type { RepoContext } from '../../lib/messages';
 import { MOCK_IMPACT, DEMO_CHANGE_REQUEST } from '../../demo/mockImpact';
 import { generateImpactMarkdown } from '../../core/graphUtils';
-import { createLocalMockImpact, rankRelevantFiles } from '../../core/relevance';
-import { sanitizeImpactResponse } from '../../core/impactValidation';
+import { createLocalImpact, rankRelevantFiles } from '../../core/relevance';
+import { MAX_CHANGE_LENGTH, MAX_IMPACT_BYTES, validateImpactResponse } from '../../core/impactValidation';
+import { githubFileUrl } from '../../lib/githubUrl';
 import FileImpactCard from '../components/FileImpactCard';
 
 interface Props {
@@ -37,57 +38,44 @@ interface Props {
 
 type ViewState = 'input' | 'loading' | 'results';
 
-const LOADING_STEPS = [
-  'Scoring file relevance for change…',
-  'Computing dependency traversal…',
-  'Preparing a graph-grounded impact report…',
-];
-
 const IMPACT_LABELS: Record<ImpactLevel, { label: string; color: string; bg: string }> = {
   high: { label: 'High Impact', color: 'text-[#f85149]', bg: 'bg-[#f85149]/10 border-[#f85149]/20' },
   medium: { label: 'Medium Impact', color: 'text-[#d29922]', bg: 'bg-[#d29922]/10 border-[#d29922]/20' },
   low: { label: 'Low Impact', color: 'text-[#3fb950]', bg: 'bg-[#3fb950]/10 border-[#3fb950]/20' },
 };
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-async function getProxyUrl(): Promise<string> {
-  return new Promise((resolve) => chrome.storage.local.get(['proxyUrl'], (result) => resolve((result.proxyUrl as string) || '')));
-}
-
-async function requestProxyImpact(changeRequest: string, graph: DependencyGraph): Promise<ImpactResponse | null> {
-  const proxyUrl = await getProxyUrl();
-  if (!proxyUrl) return null;
-  let origin: string;
+async function requestProxyImpact(
+  proxyUrl: string, changeRequest: string, graph: DependencyGraph, signal: AbortSignal,
+): Promise<ImpactResponse | null> {
   try {
     const endpoint = new URL(proxyUrl);
     if (endpoint.protocol !== 'https:') return null;
-    origin = `${endpoint.origin}/*`;
-  } catch {
-    return null;
-  }
 
-  const granted = await new Promise<boolean>((resolve) => {
-    chrome.permissions.contains({ origins: [origin] }, (hasPermission) => {
-      if (hasPermission) return resolve(true);
-      chrome.permissions.request({ origins: [origin] }, resolve);
+    const ranked = rankRelevantFiles(changeRequest, graph, 10);
+    const paths = new Set(ranked.map(({ path }) => path));
+    const files = ranked.map(({ path }) => {
+      const node = graph[path];
+      return {
+        path,
+        summary: node.summary.slice(0, 500),
+        imports: node.imports.filter((entry) => paths.has(entry)),
+        dependents: node.dependents.filter((entry) => paths.has(entry)),
+      };
     });
-  });
-  if (!granted) return null;
+    if (!files.length) return null;
+    const body = JSON.stringify({ changeRequest, files });
+    if (new TextEncoder().encode(body).byteLength > MAX_IMPACT_BYTES) return null;
 
-  const files = rankRelevantFiles(changeRequest, graph, 10).map(({ path }) => {
-    const node = graph[path];
-    return { path, summary: node.summary, imports: node.imports, dependents: node.dependents };
-  });
-  if (!files.length) return null;
-  try {
-    const response = await fetch(proxyUrl, {
+    const granted = await chrome.permissions.request({ origins: [`${endpoint.origin}/*`] });
+    if (!granted || signal.aborted) return null;
+    const response = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ changeRequest, files }),
+      body,
+      signal,
     });
     if (!response.ok) return null;
-    return sanitizeImpactResponse(await response.json(), graph);
+    return validateImpactResponse(await response.json(), paths);
   } catch {
     return null;
   }
@@ -106,7 +94,21 @@ export default function ImpactTab({
   repositoryReady,
 }: Props) {
   const [view, setView] = useState<ViewState>(impactResult ? 'results' : 'input');
-  const [loadingStep, setLoadingStep] = useState(0);
+  const [proxyUrl, setProxyUrl] = useState<string>();
+  const analysis = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (isDemoMode) return;
+    let disposed = false;
+    void chrome.storage.local.get('proxyUrl').then(({ proxyUrl: value }) => {
+      if (!disposed) setProxyUrl(typeof value === 'string' ? value.trim() : '');
+    }).catch(() => {
+      if (!disposed) setProxyUrl('');
+    });
+    return () => { disposed = true; };
+  }, [isDemoMode]);
+
+  useLayoutEffect(() => () => analysis.current?.abort(), []);
   const [copied, setCopied] = useState(false);
   const [expandedSections, setExpandedSections] = useState<Record<string, boolean>>({
     high: true,
@@ -127,20 +129,25 @@ export default function ImpactTab({
       return;
     }
 
-    if (!isDemoMode && Object.keys(graph).length === 0) return;
-
-    const proxyResult = !isDemoMode ? requestProxyImpact(changeRequest, graph) : null;
+    if (analysis.current || (!isDemoMode && (!repositoryReady || proxyUrl === undefined))) return;
+    const controller = new AbortController();
+    analysis.current = controller;
     setView('loading');
-    setLoadingStep(0);
 
-    for (let i = 0; i < LOADING_STEPS.length; i++) {
-      setLoadingStep(i);
-      await sleep(250 + Math.random() * 200);
+    let result: ImpactResponse;
+    if (isDemoMode) {
+      result = { ...MOCK_IMPACT, source: 'demo' };
+    } else {
+      const aiResult = proxyUrl
+        ? await requestProxyImpact(proxyUrl, changeRequest.trim(), graph, AbortSignal.any([controller.signal, AbortSignal.timeout(25_000)]))
+        : null;
+      result = aiResult ?? createLocalImpact(changeRequest, graph);
+      if (proxyUrl && !aiResult) {
+        result = { ...result, source: 'fallback', summary: `AI analysis was unavailable. ${result.summary}` };
+      }
     }
-
-    const result = isDemoMode
-      ? { ...MOCK_IMPACT, source: 'demo' as const }
-      : await proxyResult ?? createLocalMockImpact(changeRequest, graph);
+    if (controller.signal.aborted) return;
+    analysis.current = null;
     onImpactResult(result);
     setView('results');
   };
@@ -159,24 +166,8 @@ export default function ImpactTab({
         <div className="w-8 h-8 border-2 border-[#58a6ff] border-t-transparent rounded-full animate-spin" />
         <div className="space-y-1">
           <p className="text-sm font-medium text-[#e6edf3]">Analyzing Impact…</p>
-          <p className="text-xs text-[#8b949e]">{LOADING_STEPS[loadingStep]}</p>
+          <p className="text-xs text-[#8b949e]">Requesting AI analysis…</p>
         </div>
-        <div className="flex gap-1">
-          {LOADING_STEPS.map((_, i) => (
-            <div
-              key={i}
-              className={clsx(
-                'h-1 rounded-full transition-all duration-300',
-                i <= loadingStep ? 'bg-[#58a6ff] w-4' : 'bg-[#30363d] w-2',
-              )}
-            />
-          ))}
-        </div>
-        {isDemoMode && (
-          <p className="text-[10px] text-[#8b949e] bg-[#161b22] px-2.5 py-1 rounded-full border border-[#30363d]">
-            Demo Mode — offline mock analysis
-          </p>
-        )}
       </div>
     );
   }
@@ -187,7 +178,6 @@ export default function ImpactTab({
         result={impactResult}
         changeRequest={changeRequest}
         currentRepo={currentRepo}
-        repoContext={repoContext}
         isDemoMode={isDemoMode}
         copied={copied}
         expandedSections={expandedSections}
@@ -243,6 +233,7 @@ export default function ImpactTab({
               }
             }}
             rows={3}
+            maxLength={MAX_CHANGE_LENGTH}
             placeholder="e.g. Add role-based access control"
             className="w-full bg-[#161b22] border border-[#30363d] rounded-md px-3 py-2 text-sm text-[#e6edf3] placeholder-[#484f58] resize-none focus:outline-none focus:border-[#58a6ff] transition-colors"
           />
@@ -252,16 +243,16 @@ export default function ImpactTab({
         <button
           type="button"
           onClick={handleAnalyze}
-          disabled={!changeRequest.trim() || (!isDemoMode && !repositoryReady)}
+          disabled={!changeRequest.trim() || (!isDemoMode && (!repositoryReady || proxyUrl === undefined))}
           className="w-full flex items-center justify-center gap-2 bg-[#238636] hover:bg-[#2ea043] disabled:opacity-40 disabled:cursor-not-allowed text-white text-sm font-medium py-2 rounded-md transition-colors"
         >
           <Search className="w-4 h-4" />
-          {isDemoMode ? 'Analyze Impact' : repositoryReady ? 'Analyze Local Impact' : 'Waiting for repository'}
+          {!isDemoMode && !repositoryReady ? 'Waiting for repository' : 'Analyze Impact'}
         </button>
 
         {!isDemoMode && repositoryReady && (
           <p className="text-[10px] text-[#8b949e] text-center leading-relaxed">
-            Uses deterministic local scoring until the optional AI proxy is configured in Phase 7.
+            {proxyUrl ? 'Uses the configured AI proxy with local analysis as a fallback.' : 'Uses local analysis. You can configure an AI proxy in Options.'}
           </p>
         )}
 
@@ -282,7 +273,6 @@ interface ResultsViewProps {
   result: ImpactResponse;
   changeRequest: string;
   currentRepo: RepoMeta;
-  repoContext: RepoContext | null;
   isDemoMode: boolean;
   copied: boolean;
   expandedSections: Record<string, boolean>;
@@ -295,7 +285,6 @@ function ResultsView({
   result,
   changeRequest,
   currentRepo,
-  repoContext,
   isDemoMode,
   copied,
   expandedSections,
@@ -309,8 +298,8 @@ function ResultsView({
     low: result.affectedFiles.filter((f) => f.impact === 'low'),
   };
 
-  const owner = repoContext?.owner ?? currentRepo.owner;
-  const repo = repoContext?.repo ?? currentRepo.repo;
+  const owner = currentRepo.owner;
+  const repo = currentRepo.repo;
   const branch = currentRepo.sha || currentRepo.branch;
 
   return (
@@ -415,7 +404,7 @@ function ResultsView({
                 <div key={i} className="bg-[#161b22] border border-[#30363d] rounded-md p-2.5 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-1">
                     {dp.path.map((p, j) => (
-                      <span key={p} className="flex items-center gap-1">
+                      <span key={j} className="flex items-center gap-1">
                         <span className="text-[10px] font-mono bg-[#0d1117] text-[#58a6ff] px-1.5 py-0.5 rounded border border-[#30363d]">
                           {p.split('/').pop()}
                         </span>
@@ -441,7 +430,7 @@ function ResultsView({
           >
             <div className="space-y-1 bg-[#161b22] border border-[#30363d] rounded-md p-2.5">
               {result.testsToUpdate.map((t) => {
-                const githubUrl = `https://github.com/${owner}/${repo}/blob/${branch}/${t}`;
+                const githubUrl = githubFileUrl(owner, repo, branch, t);
                 return (
                   <a
                     key={t}
@@ -484,15 +473,25 @@ function ResultsView({
   );
 }
 
+const SOURCE_LABELS = {
+  demo: 'Demo analysis',
+  local: 'Local analysis',
+  fallback: 'AI fallback',
+  ai: 'AI analysis',
+} as const;
+
+export function analysisSourceLabel(source: ImpactResponse['source']): string {
+  return source ? SOURCE_LABELS[source] : 'Analyzed';
+}
+
 function AnalysisBadge({ source }: { source: NonNullable<ImpactResponse['source']> }) {
-  const labels = {
-    demo: ['Demo Mode', 'bg-[#58a6ff]/10 text-[#58a6ff] border-[#58a6ff]/20'],
-    local: ['Local mock analysis', 'bg-[#d29922]/10 text-[#d29922] border-[#d29922]/20'],
-    fallback: ['AI fallback', 'bg-[#d29922]/10 text-[#d29922] border-[#d29922]/20'],
-    ai: ['AI analysis', 'bg-[#3fb950]/10 text-[#3fb950] border-[#3fb950]/20'],
-  } as const;
-  const [label, classes] = labels[source];
-  return <span className={`text-[10px] border px-2 py-0.5 rounded-full ${classes}`}>{label}</span>;
+  const colors = {
+    demo: 'bg-[#58a6ff]/10 text-[#58a6ff] border-[#58a6ff]/20',
+    local: 'bg-[#58a6ff]/10 text-[#58a6ff] border-[#58a6ff]/20',
+    fallback: 'bg-[#d29922]/10 text-[#d29922] border-[#d29922]/20',
+    ai: 'bg-[#3fb950]/10 text-[#3fb950] border-[#3fb950]/20',
+  };
+  return <span className={`text-xs font-semibold border px-2 py-0.5 rounded-full ${colors[source]}`}>{analysisSourceLabel(source)}</span>;
 }
 
 function Section({

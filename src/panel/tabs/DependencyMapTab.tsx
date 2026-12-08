@@ -1,3 +1,4 @@
+import { githubFileUrl } from '../../lib/githubUrl';
 import { useMemo, useCallback, useEffect, useState } from 'react';
 import ReactFlow, {
   Background,
@@ -13,7 +14,6 @@ import 'reactflow/dist/style.css';
 import dagre from 'dagre';
 import { Network, AlertCircle, Info, Search, X } from 'lucide-react';
 import type { DependencyGraph, ImpactResponse, RepoMeta } from '../../core/types';
-import type { RepoContext } from '../../lib/messages';
 import { computeIndirectImpact } from '../../core/graphUtils';
 import FileNode, { type FileNodeData, type ImpactHighlight } from '../components/FileNode';
 
@@ -22,7 +22,6 @@ const nodeTypes = {
 };
 
 interface Props {
-  repoContext: RepoContext | null;
   graph: DependencyGraph;
   currentRepo: RepoMeta;
   isDemoMode: boolean;
@@ -62,7 +61,6 @@ function getLayoutedElements(nodes: Node<FileNodeData>[], edges: Edge[]) {
 }
 
 export default function DependencyMapTab({
-  repoContext,
   graph,
   currentRepo,
   isDemoMode,
@@ -78,8 +76,7 @@ export default function DependencyMapTab({
     return computeIndirectImpact(Array.from(directImpactPaths), graph, 2);
   }, [impactResult, directImpactPaths, graph]);
 
-  const owner = repoContext?.owner ?? currentRepo.owner;
-  const repo = repoContext?.repo ?? currentRepo.repo;
+  const { owner, repo } = currentRepo;
   const branch = currentRepo.branch;
   const ref = currentRepo.sha || branch;
   const [query, setQuery] = useState('');
@@ -113,7 +110,7 @@ export default function DependencyMapTab({
 
       const githubUrl =
         owner && repo
-          ? `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/blob/${encodeURIComponent(ref)}/${filePath.split('/').map(encodeURIComponent).join('/')}`
+          ? githubFileUrl(owner, repo, ref, filePath)
           : undefined;
 
       return {

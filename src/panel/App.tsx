@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useLayoutEffect, useState, useRef } from 'react';
 import {
   GitBranch,
   Layers,
@@ -8,119 +8,210 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import clsx from 'clsx';
-import type { RepoContext } from '../lib/messages';
+import { sameRequest, type MessageType, type RepoContext, type RepositoryRequest, type RepositoryScope } from '../lib/messages';
+import { repositoryFromUrl, repositoryIdentity } from '../lib/githubUrl';
 import type { DependencyGraph, ImpactResponse, RepoMeta } from '../core/types';
 import type { RepositoryFetchResult, RepositoryProgress, RepositorySnapshot } from '../core/types';
 import { MOCK_GRAPH, MOCK_REPO } from '../demo/mockGraph';
 import { DEMO_CHANGE_REQUEST } from '../demo/mockImpact';
-import ImpactTab from './tabs/ImpactTab';
+import ImpactTab, { analysisSourceLabel } from './tabs/ImpactTab';
 import DependencyMapTab from './tabs/DependencyMapTab';
 
 type TabId = 'impact' | 'deps';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('impact');
-  const [repoContext, setRepoContext] = useState<RepoContext | null>(null);
-  const [isDemoMode, setIsDemoMode] = useState<boolean>(true);
-  const [changeRequest, setChangeRequest] = useState<string>(DEMO_CHANGE_REQUEST);
+  const [demoMode, setDemoMode] = useState<boolean | null>(null);
+  const [target, setTarget] = useState<{ tabId: number; context: RepoContext | null } | null>(null);
+
+  useEffect(() => {
+    let disposed = false;
+    let windowId: number | undefined;
+    let activeId: number | undefined;
+    let revision = 0;
+    let expectedUrl: string | undefined;
+
+    async function readContext(tabId: number): Promise<void> {
+      const request = ++revision;
+      let context: RepoContext | null = null;
+      try {
+        const response: MessageType | undefined = await chrome.tabs.sendMessage(tabId, { type: 'GET_REPO_CONTEXT' });
+        if (response?.type === 'REPO_CONTEXT_RESPONSE') context = response.payload;
+      } catch {
+        // Non-GitHub pages and tabs still loading have no content script.
+      }
+      if (!disposed && request === revision && activeId === tabId) {
+        const expectedRepo = expectedUrl && repositoryIdentity(repositoryFromUrl(expectedUrl));
+        const currentRepo = repositoryIdentity(context);
+        setTarget({ tabId, context: !expectedUrl || currentRepo === expectedRepo ? context : null });
+      }
+    }
+
+    function select(tabId: number | undefined, url?: string): void {
+      if (activeId === tabId) return;
+      activeId = tabId;
+      expectedUrl = url;
+      revision++;
+      setTarget(null);
+      if (tabId !== undefined) void readContext(tabId);
+    }
+
+    const onActivated = (event: { tabId: number; windowId: number }) => {
+      if (event.windowId === windowId) select(event.tabId);
+    };
+    const onUpdated = (tabId: number, change: { url?: string; status?: string }) => {
+      if (tabId !== activeId) return;
+      if (change.url) {
+        expectedUrl = change.url;
+        const identity = repositoryIdentity(repositoryFromUrl(change.url));
+        setTarget((previous) => repositoryIdentity(previous?.context ?? null) === identity
+          ? previous : { tabId, context: null });
+      }
+      if (change.url || change.status === 'complete') void readContext(tabId);
+    };
+    const onRemoved = (tabId: number) => {
+      if (tabId === activeId) select(undefined);
+    };
+    const onMessage = (message: MessageType, sender: chrome.runtime.MessageSender) => {
+      if (message.type === 'REPO_CONTEXT' && sender.tab?.id !== undefined && sender.tab.id === activeId) {
+        void readContext(activeId);
+      }
+    };
+    const onSettings = (changes: { [key: string]: chrome.storage.StorageChange }, area: string) => {
+      if (area === 'local' && changes.demoMode) setDemoMode(changes.demoMode.newValue === true);
+    };
+
+    chrome.tabs.onActivated.addListener(onActivated);
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    chrome.runtime.onMessage.addListener(onMessage);
+    chrome.storage.onChanged.addListener(onSettings);
+    void chrome.storage.local.get('demoMode').then((settings) => {
+      if (!disposed) setDemoMode((current) => current ?? (settings.demoMode === true));
+    }).catch(() => {
+      if (!disposed) setDemoMode((current) => current ?? false);
+    });
+    void chrome.windows.getCurrent().then(async (window) => {
+      if (disposed || window.id == null) return;
+      windowId = window.id;
+      const beforeQuery = revision;
+      const [tab] = await chrome.tabs.query({ active: true, windowId });
+      if (!disposed && beforeQuery === revision) select(tab?.id, tab?.url);
+    }).catch(() => {});
+
+    return () => {
+      disposed = true;
+      chrome.tabs.onActivated.removeListener(onActivated);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      chrome.runtime.onMessage.removeListener(onMessage);
+      chrome.storage.onChanged.removeListener(onSettings);
+    };
+  }, []);
+
+  const context = target?.context ?? null;
+  return (
+    <RepositoryPanel
+      key={JSON.stringify([target?.tabId, repositoryIdentity(context), demoMode])}
+      activeTab={activeTab}
+      setActiveTab={setActiveTab}
+      repoContext={context}
+      tabId={target?.tabId}
+      isDemoMode={demoMode === true}
+      settingsReady={demoMode !== null}
+    />
+  );
+}
+
+function RepositoryPanel({
+  activeTab, setActiveTab, repoContext, tabId, isDemoMode, settingsReady,
+}: {
+  activeTab: TabId;
+  setActiveTab: (tab: TabId) => void;
+  repoContext: RepoContext | null;
+  tabId?: number;
+  isDemoMode: boolean;
+  settingsReady: boolean;
+}) {
+  const [changeRequest, setChangeRequest] = useState(isDemoMode ? DEMO_CHANGE_REQUEST : '');
   const [impactResult, setImpactResult] = useState<ImpactResponse | null>(null);
   const [snapshot, setSnapshot] = useState<RepositorySnapshot | null>(null);
   const [progress, setProgress] = useState<RepositoryProgress | null>(null);
   const [fetchError, setFetchError] = useState<RepositoryFetchResult | null>(null);
+  const request = useRef<RepositoryRequest | null>(null);
+  const scope = useRef<RepositoryScope>('all');
+  const contextRef = useRef(repoContext);
+  contextRef.current = repoContext;
 
-  // Load storage settings on mount
-  useEffect(() => {
-    chrome.storage?.local?.get(['demoMode'], (res) => {
-      if (typeof res?.demoMode === 'boolean') {
-        setIsDemoMode(res.demoMode);
-      }
-    });
+  function stopRequest(): void {
+    if (!request.current) return;
+    const payload = request.current;
+    request.current = null;
+    chrome.runtime.sendMessage({ type: 'CANCEL_REPOSITORY', payload } satisfies MessageType).catch(() => {});
+  }
 
-    // Request active tab context
-    chrome.runtime?.sendMessage?.({ type: 'GET_REPO_CONTEXT' }).then((response) => {
-      if (response?.payload) {
-        setRepoContext(response.payload as RepoContext);
-        // If real repo detected, default demo mode to false unless saved
-        chrome.storage?.local?.get(['demoMode'], (res) => {
-          if (typeof res?.demoMode !== 'boolean') {
-            setIsDemoMode(false);
-          }
-        });
-      }
-    }).catch(() => {});
-
-    const listener = (message: { type: string; payload?: RepoContext }) => {
-      if (message.type === 'REPO_CONTEXT' && message.payload) {
-        setRepoContext(message.payload);
-      }
-    };
-    chrome.runtime?.onMessage?.addListener(listener);
-    return () => chrome.runtime?.onMessage?.removeListener(listener);
-  }, []);
-
-  const loadRepository = async (scope: 'all' | 'src' = 'all') => {
-    if (!repoContext || isDemoMode) return;
+  async function loadRepository(nextScope = scope.current): Promise<void> {
+    if (tabId == null || !contextRef.current || isDemoMode || !settingsReady) return;
+    stopRequest();
+    scope.current = nextScope;
+    const id = { tabId, requestId: crypto.randomUUID() };
+    request.current = id;
     setFetchError(null);
     setProgress({ stage: 'discovering', completed: 0, total: 1, message: 'Connecting to GitHub…' });
     try {
-      const response = await chrome.runtime.sendMessage({
-        type: 'FETCH_REPOSITORY', payload: { context: repoContext, scope },
-      });
-      const result = response?.payload as RepositoryFetchResult | undefined;
-      if (result?.snapshot) {
+      const response: MessageType | undefined = await chrome.runtime.sendMessage({
+        type: 'FETCH_REPOSITORY',
+        payload: { ...id, context: contextRef.current, scope: nextScope },
+      } satisfies MessageType);
+      if (!sameRequest(request.current, id)) return;
+      if (response?.type !== 'REPOSITORY_FETCH_RESPONSE' || !sameRequest(id, response.payload)) {
+        throw new Error('Unexpected repository response');
+      }
+      const result = response.payload;
+      if (result.snapshot) {
         setSnapshot(result.snapshot);
-        setProgress({ stage: 'complete', completed: result.snapshot.sourceFiles.length, total: result.snapshot.sourceFiles.length, message: `Ready — ${result.snapshot.sourceFiles.length} files fetched` });
+        const total = result.snapshot.sourceFiles.length;
+        setProgress({ stage: 'complete', completed: total, total, message: result.cached ? `${total} cached files` : `${total} files ready` });
       } else {
-        setFetchError(result ?? { error: 'network_error', message: 'Unable to fetch this repository.' });
+        setFetchError(result);
         setProgress(null);
-        if (result?.error !== 'too_large') {
-          setIsDemoMode(true);
-          chrome.storage?.local?.set({ demoMode: true });
-        }
       }
     } catch {
+      if (!sameRequest(request.current, id)) return;
       setFetchError({ error: 'network_error', message: 'Unable to communicate with RepoLens.' });
       setProgress(null);
-      setIsDemoMode(true);
-      chrome.storage?.local?.set({ demoMode: true });
+    } finally {
+      if (sameRequest(request.current, id)) request.current = null;
     }
-  };
+  }
 
-  useEffect(() => {
-    if (!repoContext || isDemoMode) return;
-    setSnapshot(null);
-    void loadRepository();
-  // Fetch only when the repository/mode changes; loadRepository reads current state.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [repoContext?.owner, repoContext?.repo, isDemoMode]);
-
-  useEffect(() => {
-    const listener = (message: { type: string; payload?: RepositoryProgress }) => {
-      if (message.type === 'REPOSITORY_PROGRESS' && message.payload) setProgress(message.payload);
+  useLayoutEffect(() => {
+    const listener = (message: MessageType) => {
+      if (message.type === 'REPOSITORY_PROGRESS' && sameRequest(request.current, message.payload)) {
+        setProgress(message.payload);
+      }
     };
-    chrome.runtime?.onMessage?.addListener(listener);
-    return () => chrome.runtime?.onMessage?.removeListener(listener);
+    chrome.runtime.onMessage.addListener(listener);
+    void loadRepository();
+    return () => {
+      chrome.runtime.onMessage.removeListener(listener);
+      stopRequest();
+    };
+    // This panel remounts when the tab, repository, or demo mode changes.
   }, []);
 
-  const currentRepo: RepoMeta = useMemo(() => {
-    if (isDemoMode || !repoContext || !snapshot) {
-      return MOCK_REPO;
-    }
-    return snapshot.meta;
-  }, [isDemoMode, repoContext, snapshot]);
+  const cancelFetch = () => {
+    stopRequest();
+    setProgress(null);
+    setFetchError({ error: 'cancelled', message: 'Fetch canceled.' });
+  };
 
-  const activeGraph: DependencyGraph = useMemo(() => {
-    if (isDemoMode || !repoContext) {
-      return MOCK_GRAPH;
-    }
-    return snapshot?.graph ?? {};
-  }, [isDemoMode, repoContext, snapshot]);
-
+  const currentRepo: RepoMeta = isDemoMode ? MOCK_REPO : snapshot?.meta ?? {
+    owner: repoContext?.owner ?? '', repo: repoContext?.repo ?? '', branch: '', sha: '',
+  };
+  const activeGraph: DependencyGraph = isDemoMode ? MOCK_GRAPH : snapshot?.graph ?? {};
   const toggleDemoMode = () => {
-    const nextVal = !isDemoMode;
-    setIsDemoMode(nextVal);
-    setFetchError(null);
-    chrome.storage?.local?.set({ demoMode: nextVal });
+    chrome.storage.local.set({ demoMode: !isDemoMode }).catch(() => {});
   };
 
   return (
@@ -169,27 +260,34 @@ export default function App() {
           <div className="flex items-center gap-1.5 min-w-0">
             <GitBranch className="w-3 h-3 text-[#58a6ff] flex-shrink-0" />
             <span className="text-xs font-mono font-medium text-[#e6edf3] truncate">
-              {currentRepo.owner}/{currentRepo.repo}
+              {currentRepo.repo ? `${currentRepo.owner}/${currentRepo.repo}` : 'No repository detected'}
             </span>
-            <span className="text-[10px] font-mono text-[#8b949e] bg-[#0d1117] px-1 rounded border border-[#30363d]">
-              {currentRepo.branch}
-            </span>
+            {currentRepo.branch && (
+              <span className="text-[10px] font-mono text-[#8b949e] bg-[#0d1117] px-1 rounded border border-[#30363d]">
+                {currentRepo.branch}
+              </span>
+            )}
           </div>
 
           {impactResult ? (
             <span className="text-[10px] text-[#3fb950] font-medium flex items-center gap-1">
               <span className="w-1.5 h-1.5 rounded-full bg-[#3fb950]" />
-              Analyzed
+              {analysisSourceLabel(impactResult.source)}
             </span>
           ) : progress ? (
-            <span className="text-[10px] text-[#d29922] flex items-center gap-1" title={progress.message}>
-              <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-              {progress.stage === 'complete' ? `${progress.total} files` : progress.message}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] text-[#d29922] flex items-center gap-1" role="status">
+                {progress.stage !== 'complete' && <RefreshCw className="w-2.5 h-2.5 animate-spin" />}
+                {progress.message}
+              </span>
+              {progress.stage !== 'complete' && (
+                <button type="button" onClick={cancelFetch} className="text-[11px] text-[#58a6ff] hover:underline">Cancel</button>
+              )}
+            </div>
           ) : (
             <span className="text-[10px] text-[#8b949e] flex items-center gap-1">
               <RefreshCw className="w-2.5 h-2.5" />
-              Ready
+              {fetchError ? (fetchError.error === 'cancelled' ? 'Canceled' : 'Unavailable') : 'Ready'}
             </span>
           )}
         </div>
@@ -215,15 +313,12 @@ export default function App() {
 
       {/* ── Tab Views ── */}
       <main className="flex-1 overflow-hidden relative">
-        {fetchError && isDemoMode && (
-          <div className="absolute inset-x-3 top-3 z-20 bg-[#161b22] border border-[#d29922]/40 rounded-lg p-2.5 shadow-xl">
-            <p className="text-xs text-[#d29922]">GitHub fetch failed — showing Demo Mode. {fetchError.message}</p>
-          </div>
-        )}
         {fetchError && !isDemoMode && (
           <div className="absolute inset-x-3 top-3 z-20 bg-[#161b22] border border-[#f85149]/40 rounded-lg p-3 shadow-xl">
-            <p className="text-xs font-semibold text-[#f85149]">Repository unavailable</p>
-            <p className="mt-1 text-xs text-[#8b949e] leading-relaxed">{fetchError.message}</p>
+            <p role="status" className="text-xs font-semibold text-[#f85149]">
+              {fetchError.error === 'cancelled' ? 'Fetch canceled' : 'Repository unavailable'}
+            </p>
+            {fetchError.error !== 'cancelled' && <p className="mt-1 text-xs text-[#8b949e] leading-relaxed">{fetchError.message}</p>}
             <div className="mt-2 flex gap-2">
               {fetchError.canScopeToSrc && <button type="button" onClick={() => void loadRepository('src')} className="text-xs text-[#58a6ff] hover:text-[#79c0ff]">Analyze /src instead</button>}
               <button type="button" onClick={() => void loadRepository()} className="text-xs text-[#58a6ff] hover:text-[#79c0ff]">Try again</button>
@@ -246,7 +341,6 @@ export default function App() {
         )}
         {activeTab === 'deps' && (
           <DependencyMapTab
-            repoContext={repoContext}
             graph={activeGraph}
             currentRepo={currentRepo}
             isDemoMode={isDemoMode}
