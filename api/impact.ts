@@ -120,8 +120,11 @@ export default async function handler(req: RequestLike, res: ResponseLike): Prom
     try {
       const result = await callGemma(prompt);
       if (validResponse(result, files)) return res.status(200).json(result);
-    } catch {
-      // Retry once, then return an explicit safe fallback below.
+    } catch (error) {
+      console.error(
+        'AI request failed:',
+        error instanceof Error ? error.message : 'Unknown error',
+      );
     }
   }
   return res.status(200).json(fallback(changeRequest, files));
