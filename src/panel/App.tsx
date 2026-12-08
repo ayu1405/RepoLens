@@ -114,7 +114,7 @@ export default function App() {
       return MOCK_GRAPH;
     }
     return snapshot?.graph ?? {};
-  }, [isDemoMode, repoContext]);
+  }, [isDemoMode, repoContext, snapshot]);
 
   const toggleDemoMode = () => {
     const nextVal = !isDemoMode;
