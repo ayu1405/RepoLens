@@ -73,50 +73,48 @@ export function findPath(
   return null;
 }
 
-/**
- * Detects strongly connected components (circular dependency groups)
- * using an iterative DFS approximation suitable for small graphs.
- */
+/** Finds strongly connected components with Tarjan's algorithm. */
 export function findCircularGroups(graph: DependencyGraph): string[][] {
-  const visited = new Set<string>();
+  const indices = new Map<string, number>();
+  const lowLinks = new Map<string, number>();
+  const stack: string[] = [];
+  const onStack = new Set<string>();
   const groups: string[][] = [];
 
-  for (const start of Object.keys(graph)) {
-    if (visited.has(start)) continue;
+  function visit(path: string): void {
+    const index = indices.size;
+    indices.set(path, index);
+    let lowLink = index;
+    stack.push(path);
+    onStack.add(path);
 
-    const stack: string[] = [start];
-    const group: string[] = [];
-    const inStack = new Set<string>();
-
-    while (stack.length > 0) {
-      const node = stack[stack.length - 1];
-      if (!inStack.has(node)) {
-        inStack.add(node);
-        group.push(node);
-      }
-
-      const graphNode = graph[node];
-      let pushed = false;
-
-      if (graphNode) {
-        for (const imp of graphNode.imports) {
-          if (!visited.has(imp) && !inStack.has(imp) && graph[imp]) {
-            stack.push(imp);
-            pushed = true;
-            break;
-          }
-        }
-      }
-
-      if (!pushed) {
-        stack.pop();
-        visited.add(node);
+    for (const imported of graph[path].imports) {
+      if (!Object.hasOwn(graph, imported)) continue;
+      const importedIndex = indices.get(imported);
+      if (importedIndex === undefined) {
+        visit(imported);
+        lowLink = Math.min(lowLink, lowLinks.get(imported)!);
+      } else if (onStack.has(imported)) {
+        lowLink = Math.min(lowLink, importedIndex);
       }
     }
 
-    if (group.length > 1) groups.push(group);
+    lowLinks.set(path, lowLink);
+    if (lowLink !== index) return;
+    const group: string[] = [];
+    let member: string;
+    do {
+      member = stack.pop()!;
+      onStack.delete(member);
+      group.push(member);
+    } while (member !== path);
+
+    if (group.length > 1 || graph[path].imports.includes(path)) groups.push(group);
   }
 
+  for (const path of Object.keys(graph)) {
+    if (!indices.has(path)) visit(path);
+  }
   return groups;
 }
 

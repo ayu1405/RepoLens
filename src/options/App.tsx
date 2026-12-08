@@ -89,7 +89,7 @@ export default function OptionsApp() {
             <div>
               <label className="text-sm font-medium text-[#e6edf3]">Proxy URL</label>
               <p className="text-xs text-[#8b949e] mt-0.5">
-                URL of your deployed AI proxy (Vercel function). Leave blank to use Demo Mode.
+                URL of your deployed AI proxy (Vercel function). Leave blank to analyze real repositories locally.
               </p>
             </div>
             <input

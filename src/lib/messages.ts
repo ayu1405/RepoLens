@@ -1,6 +1,4 @@
-// Typed message definitions for the extension message bus
-
-import type { RepositoryFetchResult, RepositoryProgress, RepositorySnapshot } from '../core/types';
+import type { RepositoryFetchResult, RepositoryProgress } from '../core/types';
 
 export type RepoContext = {
   owner: string;
@@ -9,23 +7,18 @@ export type RepoContext = {
   href: string;
 };
 
+export type RepositoryScope = 'all' | 'src';
+export type RepositoryRequest = { tabId: number; requestId: string };
+
+export function sameRequest(a?: RepositoryRequest | null, b?: RepositoryRequest | null): boolean {
+  return Boolean(a && b && a.tabId === b.tabId && a.requestId === b.requestId);
+}
+
 export type MessageType =
-  | { type: 'REPO_CONTEXT'; payload: RepoContext }
-  | { type: 'OPEN_PANEL' }
+  | { type: 'REPO_CONTEXT'; payload: RepoContext | null }
   | { type: 'GET_REPO_CONTEXT' }
   | { type: 'REPO_CONTEXT_RESPONSE'; payload: RepoContext | null }
-  | { type: 'FETCH_REPOSITORY'; payload: { context: RepoContext; scope?: 'all' | 'src' } }
-  | { type: 'REPOSITORY_FETCH_RESPONSE'; payload: RepositoryFetchResult }
-  | { type: 'REPOSITORY_PROGRESS'; payload: RepositoryProgress }
-  | { type: 'GET_REPOSITORY_SNAPSHOT'; payload: { owner: string; repo: string; sha: string } }
-  | { type: 'REPOSITORY_SNAPSHOT_RESPONSE'; payload: RepositorySnapshot | null }
-  | { type: 'PING' }
-  | { type: 'PONG' };
-
-export function sendToBackground(message: MessageType): Promise<unknown> {
-  return chrome.runtime.sendMessage(message);
-}
-
-export function sendToTab(tabId: number, message: MessageType): Promise<unknown> {
-  return chrome.tabs.sendMessage(tabId, message);
-}
+  | { type: 'FETCH_REPOSITORY'; payload: RepositoryRequest & { context: RepoContext; scope: RepositoryScope } }
+  | { type: 'CANCEL_REPOSITORY'; payload: RepositoryRequest }
+  | { type: 'REPOSITORY_FETCH_RESPONSE'; payload: RepositoryRequest & RepositoryFetchResult }
+  | { type: 'REPOSITORY_PROGRESS'; payload: RepositoryRequest & RepositoryProgress };

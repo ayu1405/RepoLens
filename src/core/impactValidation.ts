@@ -1,46 +1,58 @@
-import type { DependencyGraph, ImpactLevel, ImpactResponse } from './types';
+import type { ImpactLevel, ImpactResponse } from './types';
 
-const levels = new Set<ImpactLevel>(['high', 'medium', 'low']);
+export const MAX_IMPACT_BYTES = 64 * 1024;
+export const MAX_CHANGE_LENGTH = 2_000;
+export const MAX_IMPACT_FILES = 10;
 
-const asStrings = (value: unknown): string[] => Array.isArray(value)
-  ? value.filter((item): item is string => typeof item === 'string')
-  : [];
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
-/** Removes unsupported and hallucinated paths from an untrusted impact response. */
-export function sanitizeImpactResponse(value: unknown, graph: DependencyGraph): ImpactResponse | null {
-  if (!value || typeof value !== 'object') return null;
-  const data = value as Record<string, unknown>;
-  if (typeof data.summary !== 'string' || !Array.isArray(data.affectedFiles)) return null;
+export function isText(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.length <= maxLength && value.trim().length > 0;
+}
 
-  const affectedFiles = data.affectedFiles.flatMap((item) => {
-    if (!item || typeof item !== 'object') return [];
-    const file = item as Record<string, unknown>;
-    if (typeof file.path !== 'string' || !graph[file.path]) return [];
-    if (typeof file.reason !== 'string' || typeof file.recommendedChange !== 'string') return [];
-    return [{
-      path: file.path,
-      impact: levels.has(file.impact as ImpactLevel) ? file.impact as ImpactLevel : 'medium',
-      reason: file.reason,
-      recommendedChange: file.recommendedChange,
-    }];
-  });
+export function isList<T>(value: unknown, limit: number, valid: (entry: unknown) => entry is T): value is T[] {
+  return Array.isArray(value) && value.length <= limit && value.every(valid);
+}
 
-  const dependencyPaths = Array.isArray(data.dependencyPaths) ? data.dependencyPaths.flatMap((item) => {
-    if (!item || typeof item !== 'object') return [];
-    const path = asStrings((item as Record<string, unknown>).path);
-    const reason = (item as Record<string, unknown>).reason;
-    return path.length >= 2 && path.every((entry) => graph[entry]) && typeof reason === 'string'
-      ? [{ path, reason }]
-      : [];
-  }) : [];
+function isImpactLevel(value: unknown): value is ImpactLevel {
+  return value === 'high' || value === 'medium' || value === 'low';
+}
+
+/** Validates the full response and returns only fields used by RepoLens. */
+export function validateImpactResponse(value: unknown, paths: ReadonlySet<string>): ImpactResponse | null {
+  const isKnownPath = (path: unknown): path is string => typeof path === 'string' && paths.has(path);
+  if (!isRecord(value) || !isText(value.summary, 4_000) ||
+      !isList(value.affectedFiles, MAX_IMPACT_FILES, isRecord) ||
+      !isList(value.dependencyPaths, MAX_IMPACT_FILES, isRecord) ||
+      !isList(value.testsToUpdate, MAX_IMPACT_FILES, isKnownPath) ||
+      !isList(value.risks, MAX_IMPACT_FILES, (risk): risk is string => isText(risk, 2_000)) ||
+      typeof value.confidence !== 'number' || !Number.isFinite(value.confidence) ||
+      value.confidence < 0 || value.confidence > 1) return null;
+
+  const affectedFiles: ImpactResponse['affectedFiles'] = [];
+  const seen = new Set<string>();
+  for (const { path, impact, reason, recommendedChange } of value.affectedFiles) {
+    if (!isKnownPath(path) || seen.has(path) || !isImpactLevel(impact) ||
+        !isText(reason, 2_000) || !isText(recommendedChange, 2_000)) return null;
+    seen.add(path);
+    affectedFiles.push({ path, impact, reason, recommendedChange });
+  }
+
+  const dependencyPaths: ImpactResponse['dependencyPaths'] = [];
+  for (const { path, reason } of value.dependencyPaths) {
+    if (!isList(path, MAX_IMPACT_FILES, isKnownPath) || path.length < 2 || !isText(reason, 2_000)) return null;
+    dependencyPaths.push({ path, reason });
+  }
 
   return {
-    summary: data.summary,
+    summary: value.summary,
     affectedFiles,
     dependencyPaths,
-    testsToUpdate: asStrings(data.testsToUpdate).filter((path) => Boolean(graph[path])),
-    risks: asStrings(data.risks),
-    confidence: typeof data.confidence === 'number' ? Math.max(0, Math.min(1, data.confidence)) : 0.5,
-    source: data.source === 'fallback' ? 'fallback' : 'ai',
+    testsToUpdate: [...new Set(value.testsToUpdate)],
+    risks: value.risks,
+    confidence: value.confidence,
+    source: value.source === 'fallback' ? 'fallback' : 'ai',
   };
 }

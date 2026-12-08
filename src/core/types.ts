@@ -61,10 +61,12 @@ export type RepositoryFetchError =
   | 'not_found'
   | 'no_supported_files'
   | 'too_large'
-  | 'network_error';
+  | 'network_error'
+  | 'cancelled';
 
 export interface RepositoryFetchResult {
   snapshot?: RepositorySnapshot;
+  cached?: boolean;
   error?: RepositoryFetchError;
   message?: string;
   canScopeToSrc?: boolean;
